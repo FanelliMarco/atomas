@@ -25,7 +25,7 @@ cd /atomas
 docker build -t atomas:latest -f .\docker\Dockerfile .
 ```
 ```bash
-docker run -p 5555:5555 --name atomas atomas:latest
+docker run -itd --name atomas-emulator --cap-add=NET_ADMIN --cap-add=NET_RAW --device /dev/kvm  --device=/dev/net/tun -p 5555:5555 -v "$(pwd):/atomas:z" atomas:latest
 ```
 ```bash
 docker exec -it atomas bash

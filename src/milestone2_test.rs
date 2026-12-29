@@ -13,7 +13,7 @@ mod solver_integration;
 
 use automation::executor::ExecutionMode;
 use automation::{
-    ActionExecutor, AutomationLoop, ExpectimaxSolver, ScreenshotSource, SimpleSolver,
+    ActionExecutor, AdbProbe, AutomationLoop, ExpectimaxSolver, ScreenshotSource, SimpleSolver,
     SimpleStrategy, SolverStrategy, adb,
 };
 
@@ -54,7 +54,13 @@ struct Args {
     #[arg(long)]
     device: Option<String>,
 
-    /// Delay in milliseconds between moves (ADB mode only)
+    /// How to wait between moves (ADB mode only). auto: ask the game when it is
+    /// ready, or use --delay-ms if that is unavailable. memory: ask the game or
+    /// fail. delay: always use --delay-ms.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "memory", "delay"])]
+    wait: String,
+
+    /// Fixed delay in milliseconds between moves, when the game cannot be asked
     #[arg(long, default_value_t = 1000)]
     delay_ms: u64,
 
@@ -108,7 +114,7 @@ fn main() -> Result<()> {
     let solver_choice = setup_solver(&args)?;
 
     // Setup components based on mode
-    let (screenshot_source, execution_mode) = if use_adb {
+    let (screenshot_source, execution_mode, probe) = if use_adb {
         // ADB Mode
         log::info!("=== ADB Mode ===");
 
@@ -123,15 +129,33 @@ fn main() -> Result<()> {
 
         log::info!("Using device: {}", device_serial);
         log::info!("Screenshot path: {:?}", args.screenshot_path);
-        log::info!("Delay between moves: {} ms", args.delay_ms);
+
+        let probe = match args.wait.as_str() {
+            "delay" => None,
+            mode => match AdbProbe::attach(&device_serial) {
+                Ok(probe) => Some(probe),
+                Err(e) if mode == "memory" => {
+                    return Err(e.context("Cannot read the game state (--wait memory)"));
+                }
+                Err(e) => {
+                    log::warn!("Cannot read the game state, using a fixed delay: {e:#}");
+                    None
+                }
+            },
+        };
+        let delay_ms = if probe.is_some() { 0 } else { args.delay_ms };
+        match probe {
+            Some(_) => log::info!("Waiting between moves: until the game is ready"),
+            None => log::info!("Waiting between moves: {delay_ms} ms"),
+        }
 
         let source = ScreenshotSource::from_adb(device_serial.clone(), args.screenshot_path);
         let executor = ExecutionMode::Adb {
             device_serial,
-            delay_ms: args.delay_ms,
+            delay_ms,
         };
 
-        (source, executor)
+        (source, executor, probe)
     } else {
         // Dry-run Mode
         log::info!("=== Dry-Run Mode ===");
@@ -140,7 +164,7 @@ fn main() -> Result<()> {
         let source = ScreenshotSource::from_file(&args.screenshot);
         let executor = ExecutionMode::DryRun;
 
-        (source, executor)
+        (source, executor, None)
     };
 
     // Validate source is available
@@ -154,13 +178,13 @@ fn main() -> Result<()> {
     let result = match solver_choice {
         SolverChoice::Simple(solver) => {
             let mut automation_loop =
-                AutomationLoop::new(screenshot_source, solver, executor, args.moves)?;
+                AutomationLoop::new(screenshot_source, solver, executor, args.moves, probe)?;
             automation_loop.run()?;
             automation_loop.stats()
         }
         SolverChoice::Expectimax(solver) => {
             let mut automation_loop =
-                AutomationLoop::new(screenshot_source, solver, executor, args.moves)?;
+                AutomationLoop::new(screenshot_source, solver, executor, args.moves, probe)?;
             automation_loop.run()?;
             automation_loop.stats()
         }

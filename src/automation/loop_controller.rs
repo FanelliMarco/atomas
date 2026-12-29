@@ -4,11 +4,19 @@
 
 use super::ActionExecutor;
 use super::ScreenshotSource;
+use super::readiness::{AdbProbe, Board, Snapshot};
 use anyhow::{Context, Result};
 use atomas_core::elements::Data;
+use std::time::Duration;
 use atomas_cv::{
     Decision, DetectionConfig, DetectionResult, GameStateDetector, map_decision_to_coordinates,
 };
+
+/// Longest wait for the board to settle. A chain through a full ring takes
+/// about 6 s, so reaching this means something else is in the way.
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for the game to react to a tap.
+const TAP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Trait for solvers that can choose moves
 pub trait DecisionSolver {
@@ -29,6 +37,18 @@ impl DecisionSolver for super::ExpectimaxSolver {
         // Call the inherent method on ExpectimaxSolver directly, not the trait method.
         super::ExpectimaxSolver::choose_move(self, detection)
     }
+}
+
+/// The detected atoms, in the same form as the board read from the game.
+fn summarize(detection: &DetectionResult<'_>) -> Board {
+    let mut ring: Vec<i16> = detection
+        .ring_elements
+        .iter()
+        .map(|(e, _)| e.element_type.to_numeric())
+        .collect();
+    ring.sort_unstable();
+    let player = detection.player_atom.as_ref().map(|(p, _)| p.element_type.to_numeric());
+    Board { ring, player }
 }
 
 /// Statistics for the automation loop
@@ -56,9 +76,11 @@ pub struct AutomationLoop<S: DecisionSolver> {
     solver: S,
     executor: ActionExecutor,
     detector: GameStateDetector,
-    elements_data: Data<'static>,
+    elements_data: &'static Data<'static>,
     max_moves: usize,
     stats: LoopStats,
+    /// Reads readiness from the game. `None`: compare screenshots instead.
+    probe: Option<AdbProbe>,
 }
 
 impl<S: DecisionSolver> AutomationLoop<S> {
@@ -68,10 +90,12 @@ impl<S: DecisionSolver> AutomationLoop<S> {
         solver: S,
         executor: ActionExecutor,
         max_moves: usize,
+        probe: Option<AdbProbe>,
     ) -> Result<Self> {
         // Load element data
         let elements_path = format!("{}/assets/txt/elements.txt", env!("CARGO_MANIFEST_DIR"));
-        let elements_data = Data::load(&elements_path);
+        // Lives as long as the program, so detections don't borrow the loop.
+        let elements_data: &'static Data<'static> = Box::leak(Box::new(Data::load(&elements_path)));
 
         // Create detector with accurate color matching config
         let mut config = DetectionConfig::accurate_color_matching();
@@ -87,6 +111,7 @@ impl<S: DecisionSolver> AutomationLoop<S> {
             elements_data,
             max_moves,
             stats: LoopStats::default(),
+            probe,
         })
     }
 
@@ -127,8 +152,53 @@ impl<S: DecisionSolver> AutomationLoop<S> {
         Ok(())
     }
 
-    /// Execute a single move
-    fn execute_move(&mut self, move_number: usize) -> Result<()> {
+    /// Wait until the game accepts input, then detect the board.
+    fn detect_when_ready(
+        &mut self,
+        move_number: usize,
+    ) -> Result<(DetectionResult<'static>, Option<Snapshot>)> {
+        const ATTEMPTS: usize = 6;
+        const RETRY_WAIT: Duration = Duration::from_millis(100);
+
+        let Some(probe) = self.probe.as_mut() else {
+            return Ok((self.detect_stable(move_number)?, None));
+        };
+        log::info!("[Move {}/{}] Waiting for the game...", move_number, self.max_moves);
+        let snapshot = probe.wait_until_ready(READY_TIMEOUT)?;
+        let board = probe.board()?;
+
+        // The game takes input slightly before the last pop and particle
+        // effects fade, so a screenshot may still be misread. Retry until it
+        // agrees with the real board.
+        let mut detection = None;
+        for attempt in 1..=ATTEMPTS {
+            let path = self
+                .screenshot_source
+                .capture(move_number)
+                .context("Failed to capture screenshot")?;
+            log::info!("[Move {}/{}] Detecting game state...", move_number, self.max_moves);
+            let result = self
+                .detector
+                .detect_from_file(&path, self.elements_data)
+                .context("Failed to detect game state")?;
+            let seen = summarize(&result);
+            detection = Some(result);
+            if seen == board {
+                break;
+            }
+            log::warn!("  Detection {attempt}/{ATTEMPTS} saw {seen:?}, the game has {board:?}");
+            if attempt == ATTEMPTS && seen.ring.len() != board.ring.len() {
+                self.stats.detection_failures += 1;
+                anyhow::bail!("Detection does not match the board - skipping move");
+            }
+            std::thread::sleep(RETRY_WAIT);
+        }
+        // Reached with a mislabelled atom at worst: positions are still right.
+        Ok((detection.context("No detection")?, Some(snapshot)))
+    }
+
+    /// Fallback without memory access: capture until two detections agree.
+    fn detect_stable(&mut self, move_number: usize) -> Result<DetectionResult<'static>> {
         // Steps 1+2: capture + detect until STABLE. Stability = two
         // consecutive detections (>=350ms apart) that agree on the board:
         // same sorted ring values and same player atom. A frame captured
@@ -139,21 +209,7 @@ impl<S: DecisionSolver> AutomationLoop<S> {
         const STABILITY_ATTEMPTS: usize = 8;
         const STABILITY_WAIT_MS: u64 = 350;
 
-        let summarize = |r: &DetectionResult<'_>| -> (Vec<i16>, Option<i16>) {
-            let mut ring: Vec<i16> = r
-                .ring_elements
-                .iter()
-                .map(|(e, _)| e.element_type.to_numeric())
-                .collect();
-            ring.sort_unstable();
-            let player = r
-                .player_atom
-                .as_ref()
-                .map(|(p, _)| p.element_type.to_numeric());
-            (ring, player)
-        };
-
-        let mut prev_summary: Option<(Vec<i16>, Option<i16>)> = None;
+        let mut prev_summary: Option<Board> = None;
         let mut detection_result = None;
         for attempt in 0..STABILITY_ATTEMPTS {
             let screenshot_path = self
@@ -173,7 +229,7 @@ impl<S: DecisionSolver> AutomationLoop<S> {
             );
             let result = self
                 .detector
-                .detect_from_file(&screenshot_path, &self.elements_data)
+                .detect_from_file(&screenshot_path, self.elements_data)
                 .context("Failed to detect game state")?;
 
             let summary = summarize(&result);
@@ -183,7 +239,7 @@ impl<S: DecisionSolver> AutomationLoop<S> {
                 if result.player_atom.is_some() { "1" } else { "0" }
             );
 
-            let plausible = !summary.0.is_empty() && summary.1.is_some();
+            let plausible = !summary.ring.is_empty() && summary.player.is_some();
             if plausible {
                 if prev_summary.as_ref() == Some(&summary) {
                     log::info!("  Stable: two consecutive captures agree");
@@ -199,13 +255,18 @@ impl<S: DecisionSolver> AutomationLoop<S> {
             std::thread::sleep(std::time::Duration::from_millis(STABILITY_WAIT_MS));
         }
 
-        let Some(detection_result) = detection_result else {
+        if detection_result.is_none() {
             self.stats.detection_failures += 1;
-            anyhow::bail!(
-                "No stable detection after {} captures - skipping move",
-                STABILITY_ATTEMPTS
-            );
-        };
+        }
+        detection_result.with_context(|| {
+            format!("No stable detection after {STABILITY_ATTEMPTS} captures - skipping move")
+        })
+    }
+
+    /// Execute a single move
+    fn execute_move(&mut self, move_number: usize) -> Result<()> {
+        // Steps 1+2: wait for the game, then capture + detect
+        let (detection_result, snapshot) = self.detect_when_ready(move_number)?;
 
         // Step 3: Choose move using solver
         log::info!("[Move {}/{}] Choosing move...", move_number, self.max_moves);
@@ -229,6 +290,12 @@ impl<S: DecisionSolver> AutomationLoop<S> {
         self.executor
             .execute_tap(coordinates, move_number)
             .context("Failed to execute tap")?;
+
+        // Step 6: make sure the game acted on it. This also stops the next
+        // move from reading the old board before the tap has landed.
+        if let (Some(probe), Some(before)) = (self.probe.as_mut(), snapshot) {
+            probe.wait_until_tap_registered(&before, TAP_TIMEOUT)?;
+        }
 
         Ok(())
     }
